@@ -1,0 +1,14 @@
+# Phase 1 — Safe Core MVP dependencies (Python 3.11)
+openai>=1.60.0,<3.0.0
+pydantic>=2.7.0,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+mss>=9.0.1,<11.0.0
+Pillow>=10.3.0,<13.0.0
+pynput>=1.7.7,<2.0.0
+pyautogui>=0.9.54,<1.0.0
+
+# Phase 2 — Hybrid Windows UI Automation
+uiautomation>=2.0.20,<3.0.0
+
+# Phase 3 — Transparent Click-Through Overlay
+PySide6-Essentials>=6.7.0,<7.0.0

@@ -1,0 +1,20 @@
+<Configuration>
+  <VGpu>Default</VGpu>
+  <Networking>Enable</Networking>
+  <AudioInput>Disable</AudioInput>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <PrinterRedirection>Disable</PrinterRedirection>
+  <ProtectedClient>Enable</ProtectedClient>
+  <MemoryInMB>4096</MemoryInMB>
+  <MappedFolders>
+    <!-- Maps ONLY local-skydive read-only; no access to user profile, browser logins, or .ssh -->
+    <MappedFolder>
+      <HostFolder>d:\Documents\Projects\MySystem\local-skydive</HostFolder>
+      <SandboxFolder>C:\Users\WDAGUtilityAccount\Desktop\local-skydive</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoExit -Command "Set-Location 'C:\Users\WDAGUtilityAccount\Desktop\local-skydive'; Write-Host 'local-skydive mapped READ-ONLY. Copy to a writable folder (e.g. C:\Work) before creating .venv or logs.' -ForegroundColor Cyan"</Command>
+  </LogonCommand>
+</Configuration>

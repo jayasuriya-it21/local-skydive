@@ -1,0 +1,29 @@
+# Secrets & local configuration (NEVER commit .env)
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime logs & captured screenshots
+logs/
+*.log
+*.jsonl
+debug_*.png
+debug_*.jpg
+debug_*.jpeg
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
