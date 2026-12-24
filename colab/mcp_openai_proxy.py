@@ -370,6 +370,23 @@ if not ollama_up():
 
 sh(f"ollama pull {{model_name}}")
 sh("ollama list")
+# Warm up the runner into GPU VRAM once so Step 1 responds in ~6s instead of ~110s cold start.
+import json as _json
+_warm_req = urllib.request.Request(
+    "http://127.0.0.1:11434/v1/chat/completions",
+    data=_json.dumps({{
+        "model": model_name,
+        "messages": [{{"role": "user", "content": "ok"}}],
+        "max_tokens": 1,
+    }}).encode("utf-8"),
+    headers={{"Content-Type": "application/json"}},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(_warm_req, timeout=180):
+        print("Warmup OK: model hot in GPU VRAM.")
+except Exception as _exc:
+    print("Warmup skipped:", _exc)
 print("COLAB_READY:", model_name)
 """
 
