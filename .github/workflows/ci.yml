@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check all Python modules
+        run: python -m compileall -q brain.py capture.py config.py main.py overlay.py safety.py ui_tree.py voice.py tests
+
+      - name: Validate Colab notebook JSON and Python cells
+        run: |
+          python -c "import ast, json, pathlib; nb = json.loads(pathlib.Path('colab/qwen3_vl_8b_proxy.ipynb').read_text(encoding='utf-8')); assert nb['nbformat'] == 4; [ast.parse(''.join(l for l in c['source'] if not l.lstrip().startswith('!'))) for c in nb['cells'] if c['cell_type'] == 'code']; print('Notebook OK')"
+
+      - name: Run headless-safe unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -m unittest -v `
+            tests.test_phase1.TestConfig `
+            tests.test_phase1.TestCaptureAndDpi.test_compute_scaled_size `
+            tests.test_phase1.TestCaptureAndDpi.test_coordinate_round_trip_1080p `
+            tests.test_phase1.TestCaptureAndDpi.test_coordinate_multi_monitor_negative_origin `
+            tests.test_phase1.TestBrainSchemaAndClient `
+            tests.test_phase1.TestSafety `
+            tests.test_phase2.TestUITreeFilteringAndNumbering `
+            tests.test_phase2.TestSetOfMarkOverlay `
+            tests.test_phase2.TestClickIdAndLabelRisk.test_click_id_triggers_risk_gate_on_risky_ui_label `
+            tests.test_phase3.TestOverlayGeometryAndFlags `
+            tests.test_phase3.TestGuideAndModeValidation.test_execute_and_guide_mutually_exclusive `
+            tests.test_phase4.TestVoiceSteeringQueue.test_stop_phrase_classification `
+            tests.test_phase4.TestVoiceSteeringQueue.test_queue_fifo_and_immediate_stop_event `
+            tests.test_phase4.TestVoiceSteeringQueue.test_brain_includes_steering_notes_when_provided `
+            tests.test_phase4.TestSandboxConfigAndLauncher.test_wsb_xml_is_valid_and_isolated
