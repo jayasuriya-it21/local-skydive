@@ -47,7 +47,7 @@ Uncomment any single preset in `.env` — no code changes required:
 | **NVIDIA NIM** | `https://integrate.api.nvidia.com/v1` | *(active NIM VLM slug)* | Free prototyping RPM-capped tier |
 | **Local Ollama** | `http://127.0.0.1:11434/v1` | `qwen3-vl:2b` | 100% offline/private ($0, zero ToS risk), fits 4 GB GTX 1650 VRAM with UI Automation tags (`API_KEY=ollama`) |
 | **OpenRouter** | `https://openrouter.ai/api/v1` | `openrouter/free` | Multi-model fallback; capped daily free quota |
-| **Colab Pro T4** | `https://YOUR-SESSION-URL/v1` | `qwen3-vl:8b` | See [colab/README.md](colab/README.md) for ToS & shutdown warnings |
+| **Colab Pro T4 (MCP)** | `http://127.0.0.1:8787/v1` | `qwen3-vl:8b` | Zero-tunnel official Colab MCP proxy (`colab/mcp_openai_proxy.py`); see [colab/README.md](colab/README.md) |
 
 ## CLI Reference
 
