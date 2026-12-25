@@ -29,7 +29,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Syntax check all Python modules
-        run: python -m compileall -q brain.py capture.py config.py main.py overlay.py safety.py ui_tree.py voice.py colab/mcp_openai_proxy.py tests
+        run: python -m compileall -q brain.py capture.py config.py main.py overlay.py safety.py skydive_bar.py ui_tree.py voice.py colab/mcp_openai_proxy.py tests
 
       - name: Validate Colab notebook JSON and Python cells
         run: |
@@ -55,4 +55,7 @@ jobs:
             tests.test_phase4.TestVoiceSteeringQueue.test_queue_fifo_and_immediate_stop_event `
             tests.test_phase4.TestVoiceSteeringQueue.test_brain_includes_steering_notes_when_provided `
             tests.test_phase4.TestSandboxConfigAndLauncher.test_wsb_xml_is_valid_and_isolated `
-            tests.test_colab_proxy
+            tests.test_colab_proxy `
+            tests.test_skydive_bar.TestSkydiveBarHelpers `
+            tests.test_skydive_bar.TestMouseTakeoverAndStdinIPC.test_cursor_moved_beyond `
+            tests.test_skydive_bar.TestMouseTakeoverAndStdinIPC.test_stdin_steering_and_inline_confirm_routing

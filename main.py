@@ -11,8 +11,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import queue
 import sys
+import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,8 +31,115 @@ import pyautogui
 from brain import ActionValidationError, AgentAction, VisionBrain
 from config import AgentConfig, load_config, mask_secret
 from overlay import OverlayController, TargetBox
-from safety import SafetyGuard, assess_risk, confirm_action, get_active_window_title
+from safety import (
+    SafetyGuard,
+    assess_risk,
+    confirm_action,
+    cursor_moved_beyond,
+    get_active_window_title,
+    get_cursor_position,
+)
 from ui_tree import UIElement, UITreeSnapshot, draw_som_overlay, extract_ui_tree
+
+EVENT_PREFIX = "__SKYDIVE_EVENT__ "
+
+
+def _emit_event(enabled: bool, event: str, **fields: object) -> None:
+    """Emit a single flushed JSON event line for `skydive_bar.py` IPC."""
+    if not enabled:
+        return
+    payload = {"event": event, **fields}
+    print(EVENT_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+class StdinSteeringBridge:
+    """Reads structured JSON-line commands (`steer`, `stop`, `confirm`) from stdin."""
+
+    def __init__(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        stream: Iterable[str] | None = None,
+    ) -> None:
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._stream = stream
+        self._steer_q: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._confirm_q: queue.Queue[bool] = queue.Queue()
+        self._stopped_by_cmd = threading.Event()
+        self._eof = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def handle_line(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
+            return
+        cmd = str(msg.get("cmd", "")).strip().lower()
+        if cmd == "steer":
+            text = " ".join(str(msg.get("text", "")).split())
+            if text:
+                self._steer_q.put(text)
+        elif cmd == "stop":
+            self._stopped_by_cmd.set()
+            self._stop_event.set()
+        elif cmd == "confirm":
+            self._confirm_q.put(bool(msg.get("approved", False)))
+
+    def _run_reader(self) -> None:
+        src = self._stream if self._stream is not None else sys.stdin
+        try:
+            for raw_line in src:
+                self.handle_line(raw_line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._eof.set()
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        thread = threading.Thread(target=self._run_reader, name="skydive-stdin-ipc", daemon=True)
+        thread.start()
+        self._thread = thread
+
+    def stop(self) -> None:
+        self._eof.set()
+
+    def __enter__(self) -> StdinSteeringBridge:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
+
+    def has_stop(self) -> bool:
+        return self._stopped_by_cmd.is_set()
+
+    def drain_instructions(self) -> list[str]:
+        items: list[str] = []
+        while True:
+            try:
+                items.append(self._steer_q.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    def wait_for_confirm(self, timeout_sec: float = 120.0) -> bool:
+        """Fail-closed wait for `{"cmd": "confirm", "approved": true|false}`."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set() or self._eof.is_set():
+                return False
+            try:
+                return bool(self._confirm_q.get(timeout=0.1))
+            except queue.Empty:
+                continue
+        return False
 
 # Keep PyAutoGUI's built-in corner failsafe enabled as belt-and-suspenders defense.
 pyautogui.FAILSAFE = True
@@ -264,6 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable optional local CPU voice steering (Silero VAD + faster-whisper).",
     )
+    parser.add_argument(
+        "--stdin-steering",
+        action="store_true",
+        help="Enable structured JSON-line stdin/stdout IPC for skydive_bar.py.",
+    )
     return parser
 
 
@@ -319,6 +434,28 @@ def run_overlay_test(
     return 0
 
 
+def _sleep_checking_takeover(
+    guard: SafetyGuard,
+    seconds: float,
+    anchor: tuple[int, int] | None,
+    threshold_px: int,
+) -> str | None:
+    """Sleep interruptibly in 0.1s slices, aborting on double-Esc or user mouse takeover."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if anchor is not None and threshold_px > 0:
+            cur = get_cursor_position()
+            if cur is not None and cursor_moved_beyond(anchor, cur, threshold_px):
+                return "User moved mouse — manual control restored."
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if guard.kill_switch.triggered:
+                return "Double-Esc kill switch triggered."
+            return None
+        if guard.sleep_interruptible(min(0.1, remaining)):
+            return "Double-Esc kill switch triggered."
+
+
 def run_agent(
     config: AgentConfig,
     capturer: ScreenCapturer,
@@ -334,6 +471,8 @@ def run_agent(
     overlay_instance: OverlayController | None = None,
     enable_voice: bool = False,
     voice_instance: object | None = None,
+    stdin_steering: bool = False,
+    ipc_bridge: StdinSteeringBridge | None = None,
 ) -> int:
     """Run the Observe -> Plan -> Act loop and return a process exit code."""
     if live_execute and guide_only:
@@ -347,6 +486,8 @@ def run_agent(
         guide_only
         or (live_execute and (config.use_overlay if use_overlay is None else use_overlay))
     )
+    emit_ipc = bool(stdin_steering or ipc_bridge is not None)
+    last_cursor: tuple[int, int] | None = None
 
     if live_execute:
         mode_name, mode_label = "execute", "AUTO-CONTROL (overlay + real mouse/keyboard input)"
@@ -356,14 +497,18 @@ def run_agent(
         mode_name, mode_label = "dry_run", "DRY-RUN (terminal preview only)"
 
     print("=" * 68)
-    print(f"local-skydive Phase 4 | Mode: {mode_label}")
+    print(f"local-skydive | Mode: {mode_label}")
     print(f"Task    : {task}")
     print(f"Backend : {config.model_name} @ {config.model_base_url}")
     print(f"UI Tree : {'ON (Set-of-Mark=' + str(config.ui_draw_som_badges) + ')' if ui_enabled else 'OFF (raw pixels)'}")
     print(f"Overlay : {'ON' if want_overlay else 'OFF'}")
     print(f"Voice   : {'ON (' + config.voice_model_size + ' ' + config.voice_device + ')' if (enable_voice or voice_instance is not None) else 'OFF'}")
     print(f"Log     : {logger.path}")
-    print("Stops   : Double-press Esc OR slam mouse into any screen corner" + (" OR say 'stop'" if (enable_voice or voice_instance is not None) else ""))
+    print(
+        "Stops   : Double-press Esc OR slam mouse into any screen corner"
+        + (f" OR move mouse >{config.mouse_takeover_px}px" if (live_execute and config.mouse_takeover_px > 0) else "")
+        + (" OR say 'stop'" if (enable_voice or voice_instance is not None) else "")
+    )
     if not config.is_local_backend:
         print("Privacy : REMOTE backend — screenshots leave this PC. Stay on non-sensitive screens.")
     print("=" * 68)
@@ -379,9 +524,12 @@ def run_agent(
             "use_ui_automation": ui_enabled,
             "use_overlay": want_overlay,
             "use_voice": bool(enable_voice or voice_instance is not None),
+            "stdin_steering": emit_ipc,
+            "mouse_takeover_px": config.mouse_takeover_px,
             "max_steps": max_steps,
         }
     )
+    _emit_event(emit_ipc, "start", mode=mode_name, task=task, model=config.model_name)
 
     with contextlib.ExitStack() as stack:
         guard = stack.enter_context(
@@ -391,6 +539,11 @@ def run_agent(
                 pause_on_sensitive_window=config.pause_on_sensitive_window,
             )
         )
+        bridge: StdinSteeringBridge | None = ipc_bridge
+        if bridge is None and stdin_steering:
+            bridge = stack.enter_context(
+                StdinSteeringBridge(stop_event=guard.kill_switch.stop_event)
+            )
         voice: Any | None = voice_instance
         if voice is None and enable_voice:
             # Lazy import so non-voice runs incur zero startup/RAM overhead.
@@ -408,6 +561,7 @@ def run_agent(
             except RuntimeError as exc:
                 print(f"\n[voice unavailable] {exc}\n", file=sys.stderr)
                 logger.write({"event": "voice_unavailable", "error": str(exc)})
+                _emit_event(emit_ipc, "error", message=str(exc))
                 return 2
 
         overlay: OverlayController | None = None
@@ -430,11 +584,36 @@ def run_agent(
                 if overlay.window_info is not None and not overlay.window_info.exclude_from_capture:
                     print("  [warn] SetWindowDisplayAffinity failed; overlay may appear in screenshots.")
 
+        def _ask_confirm(risk_obj: Any, description: str) -> bool:
+            if bridge is not None:
+                _emit_event(
+                    emit_ipc,
+                    "risk_prompt",
+                    description=description,
+                    reasons=list(risk_obj.reasons),
+                )
+                return bridge.wait_for_confirm()
+            return confirm_action(risk_obj, description)
+
         for step in range(1, max_steps + 1):
+            if bridge is not None:
+                if bridge.has_stop():
+                    print("\n[ABORT] Stop requested by top bar.")
+                    logger.write({"event": "abort", "step": step, "reason": "ipc_stop"})
+                    _emit_event(emit_ipc, "abort", step=step, reason="Stop requested by top bar.")
+                    return 130
+                ipc_notes = bridge.drain_instructions()
+                if ipc_notes:
+                    for note in ipc_notes:
+                        print(f"\n[STEER] User instruction: {note}")
+                        logger.write({"event": "ipc_steering", "step": step, "text": note})
+                    steering_notes.extend(ipc_notes)
+
             if voice is not None:
                 if voice.has_stop():
                     print("\n[ABORT] Voice stop command received.")
                     logger.write({"event": "abort", "step": step, "reason": "voice_stop"})
+                    _emit_event(emit_ipc, "abort", step=step, reason="Voice stop command received.")
                     return 130
                 new_notes = voice.drain_instructions()
                 if new_notes:
@@ -443,24 +622,49 @@ def run_agent(
                         logger.write({"event": "voice_steering", "step": step, "text": note})
                     steering_notes.extend(new_notes)
 
+            if live_execute and last_cursor is not None and config.mouse_takeover_px > 0:
+                cur_cursor = get_cursor_position()
+                if cur_cursor is not None and cursor_moved_beyond(
+                    last_cursor, cur_cursor, config.mouse_takeover_px
+                ):
+                    msg = "User moved mouse — manual control restored."
+                    print(f"\n[ABORT] {msg}")
+                    logger.write({"event": "abort", "step": step, "reason": "mouse_takeover"})
+                    _emit_event(emit_ipc, "abort", step=step, reason=msg)
+                    return 130
+
             abort_reason = guard.check_abort_reason()
             if abort_reason:
                 print(f"\n[ABORT] {abort_reason}")
                 logger.write({"event": "abort", "step": step, "reason": abort_reason})
+                _emit_event(emit_ipc, "abort", step=step, reason=abort_reason)
                 return 130
 
             active_window = get_active_window_title()
-            if not config.is_local_backend and not guard.confirm_remote_capture(active_window):
-                print(f"\n[PAUSED] User declined sending screenshot of {active_window!r}.")
-                logger.write(
-                    {
-                        "event": "abort",
-                        "step": step,
-                        "reason": "user_declined_remote_capture",
-                        "window": active_window,
-                    }
-                )
-                return 0
+            if not config.is_local_backend:
+                def _remote_input_fn(_: str) -> str:
+                    if bridge is not None:
+                        _emit_event(
+                            emit_ipc,
+                            "risk_prompt",
+                            description=f"Capture sensitive window '{active_window}' for remote backend",
+                            reasons=[f"Foreground window looks sensitive ({active_window!r})"],
+                        )
+                        return "y" if bridge.wait_for_confirm() else "n"
+                    return input("Approve this action? [y/N]: ")
+
+                if not guard.confirm_remote_capture(active_window, input_fn=_remote_input_fn):
+                    print(f"\n[PAUSED] User declined sending screenshot of {active_window!r}.")
+                    logger.write(
+                        {
+                            "event": "abort",
+                            "step": step,
+                            "reason": "user_declined_remote_capture",
+                            "window": active_window,
+                        }
+                    )
+                    _emit_event(emit_ipc, "abort", step=step, reason="Declined remote capture.")
+                    return 0
 
             frame = capturer.capture()
             snapshot: UITreeSnapshot | None = None
@@ -495,6 +699,8 @@ def run_agent(
                 else:
                     overlay.show_auto(status_text=f"Step {step}/{max_steps}: Planning next action...")
 
+            _emit_event(emit_ipc, "step", step=step, max_steps=max_steps, window=active_window)
+
             ui_note = (
                 f" | UI={len(snapshot.elements)} ({snapshot.extraction_ms:.0f} ms"
                 + (", truncated)" if snapshot.truncated else ")")
@@ -517,11 +723,13 @@ def run_agent(
             except ActionValidationError as exc:
                 print(f"  [error] Invalid model action: {exc}")
                 logger.write({"event": "validation_error", "step": step, "error": str(exc)})
+                _emit_event(emit_ipc, "error", step=step, message=f"Invalid model action: {exc}")
                 history.append(f"Step {step}: invalid output -> {exc}")
                 continue
             except Exception as exc:
                 print(f"  [fatal] Backend call failed: {exc}")
                 logger.write({"event": "backend_error", "step": step, "error": str(exc)})
+                _emit_event(emit_ipc, "error", step=step, message=str(exc))
                 return 1
 
             latency_ms = round((time.perf_counter() - t0) * 1000)
@@ -555,6 +763,15 @@ def run_agent(
                     "risk_reasons": risk.reasons,
                 }
             )
+            _emit_event(
+                emit_ipc,
+                "plan",
+                step=step,
+                latency_ms=latency_ms,
+                brief=f"{action.format_brief()}{target_desc}",
+                reason=action.reason,
+                risky=risk.is_risky,
+            )
 
             if action.action == "done":
                 summary = action.summary or action.reason
@@ -563,6 +780,7 @@ def run_agent(
                     overlay.show_guide(status_text="Task complete", detail_text=summary)
                     guard.sleep_interruptible(min(1.5, config.guide_display_sec))
                 logger.write({"event": "done", "step": step, "summary": action.summary})
+                _emit_event(emit_ipc, "done", step=step, summary=summary)
                 return 0
 
             if action.action == "click_id" and target_elem is None:
@@ -591,11 +809,19 @@ def run_agent(
                         target=target_box,
                         risky=risk.is_risky,
                     )
+                _emit_event(
+                    emit_ipc,
+                    "guide",
+                    step=step,
+                    brief=f"{action.format_brief()}{target_desc}",
+                    reason=action.reason,
+                )
                 history.append(
                     f"Step {step}: [guide] {action.format_brief()}{target_desc}{coord_info}"
                 )
                 if guard.sleep_interruptible(config.guide_display_sec):
                     print("\n[ABORT] Double-Esc kill switch triggered.")
+                    _emit_event(emit_ipc, "abort", step=step, reason="Stop triggered.")
                     return 130
                 continue
 
@@ -606,20 +832,23 @@ def run_agent(
                 )
                 if guard.sleep_interruptible(config.action_delay_sec):
                     print("\n[ABORT] Double-Esc kill switch triggered.")
+                    _emit_event(emit_ipc, "abort", step=step, reason="Stop triggered.")
                     return 130
                 continue
 
             if risk.is_risky:
                 if overlay is not None:
                     overlay.show_auto(
-                        status_text="Waiting for [y/N] confirmation in terminal...",
+                        status_text=(
+                            "Waiting for Approve/Deny in top bar..."
+                            if bridge is not None
+                            else "Waiting for [y/N] confirmation in terminal..."
+                        ),
                         detail_text=f"{action.format_brief()}{target_desc} — {'; '.join(risk.reasons)}",
                         target=target_box,
                         risky=True,
                     )
-                approved = confirm_action(
-                    risk, f"{action.format_brief()}{target_desc}{coord_info}"
-                )
+                approved = _ask_confirm(risk, f"{action.format_brief()}{target_desc}{coord_info}")
                 if not approved:
                     print("  [blocked] Action rejected by user.")
                     logger.write({"event": "blocked", "step": step, "reasons": risk.reasons})
@@ -636,12 +865,14 @@ def run_agent(
                 if guard.sleep_interruptible(config.auto_flash_sec):
                     print("\n[ABORT] Double-Esc kill switch triggered.")
                     logger.write({"event": "abort", "step": step, "reason": "double_esc_during_flash"})
+                    _emit_event(emit_ipc, "abort", step=step, reason="Stop triggered.")
                     return 130
 
             abort_reason = guard.check_abort_reason()
             if abort_reason:
                 print(f"\n[ABORT] {abort_reason}")
                 logger.write({"event": "abort", "step": step, "reason": abort_reason})
+                _emit_event(emit_ipc, "abort", step=step, reason=abort_reason)
                 return 130
 
             try:
@@ -649,19 +880,31 @@ def run_agent(
             except (InterruptedError, pyautogui.FailSafeException) as exc:
                 print(f"\n[ABORT] {exc}")
                 logger.write({"event": "abort", "step": step, "reason": str(exc)})
+                _emit_event(emit_ipc, "abort", step=step, reason=str(exc))
                 return 130
 
+            last_cursor = get_cursor_position()
             print(f"  [executed] {outcome}")
             logger.write({"event": "executed", "step": step, "outcome": outcome})
+            _emit_event(emit_ipc, "executed", step=step, outcome=outcome)
             history.append(f"Step {step}: {action.format_brief()}{target_desc} -> {outcome}")
 
-            if guard.sleep_interruptible(config.action_delay_sec):
-                print("\n[ABORT] Double-Esc kill switch triggered.")
-                logger.write({"event": "abort", "step": step, "reason": "double_esc_after_step"})
+            pause_abort = _sleep_checking_takeover(
+                guard,
+                config.action_delay_sec,
+                last_cursor,
+                config.mouse_takeover_px,
+            )
+            if pause_abort:
+                print(f"\n[ABORT] {pause_abort}")
+                reason_code = "mouse_takeover" if "mouse" in pause_abort.lower() else "double_esc_after_step"
+                logger.write({"event": "abort", "step": step, "reason": reason_code})
+                _emit_event(emit_ipc, "abort", step=step, reason=pause_abort)
                 return 130
 
     print(f"\n[STOP] Reached max_steps={max_steps} without 'done'.")
     logger.write({"event": "max_steps", "max_steps": max_steps})
+    _emit_event(emit_ipc, "done", step=max_steps, summary=f"Reached max_steps={max_steps}.")
     return 0
 
 
@@ -739,6 +982,7 @@ def main(argv: list[str] | None = None) -> int:
         guide_only=bool(args.guide),
         use_overlay=False if args.no_overlay else None,
         enable_voice=bool(args.voice),
+        stdin_steering=bool(args.stdin_steering),
     )
 
 

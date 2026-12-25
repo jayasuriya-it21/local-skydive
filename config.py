@@ -103,6 +103,7 @@ class AgentConfig:
 
     double_esc_window_sec: float = 0.5
     failsafe_corner_px: int = 4
+    mouse_takeover_px: int = 80
     pause_on_sensitive_window: bool = True
 
     log_dir: Path = PROJECT_ROOT / "logs"
@@ -181,6 +182,7 @@ def load_config(env_path: Path | None = None) -> AgentConfig:
         model_max_tokens=_env_int("MODEL_MAX_TOKENS", 512, minimum=64),
         double_esc_window_sec=_env_float("DOUBLE_ESC_WINDOW_SEC", 0.5, minimum=0.1),
         failsafe_corner_px=_env_int("FAILSAFE_CORNER_PX", 4, minimum=0),
+        mouse_takeover_px=_env_int("MOUSE_TAKEOVER_PX", 80, minimum=0),
         pause_on_sensitive_window=_env_bool("PAUSE_ON_SENSITIVE_WINDOW", True),
         log_dir=log_dir,
         save_screenshots=_env_bool("SAVE_SCREENSHOTS", False),

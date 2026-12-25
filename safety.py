@@ -321,6 +321,19 @@ def assess_risk(
     return RiskAssessment(reasons=unique_reasons, sensitive_window=sensitive)
 
 
+def cursor_moved_beyond(
+    anchor: tuple[int, int],
+    current: tuple[int, int],
+    threshold_px: int,
+) -> bool:
+    """Return True when cursor moved further than `threshold_px` Euclidean pixels from `anchor`."""
+    if threshold_px <= 0:
+        return False
+    dx = current[0] - anchor[0]
+    dy = current[1] - anchor[1]
+    return (dx * dx + dy * dy) > (threshold_px * threshold_px)
+
+
 def confirm_action(
     assessment: RiskAssessment,
     description: str,

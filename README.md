@@ -12,6 +12,8 @@ A modular, safe, backend-swappable **Windows 11 desktop computer-use agent** bui
 | `brain.py` | OpenAI-compatible VLM client enforcing strict Pydantic JSON actions (`click_id`, `click_xy`, `double_click`, `type_text`, `hotkey`, `scroll`, `wait`, `done`) |
 | `safety.py` | Global double-`Esc` kill switch (debounced), 4-corner mouse failsafe, sensitive-window pause, risky-action/UI-label `[y/N]` gate |
 | `overlay.py` | Frameless click-through PySide6 HUD running in an isolated subprocess (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_NOACTIVATE`, `WDA_EXCLUDEFROMCAPTURE`) |
+| `skydive_bar.py` | Clean-room Skydive-style floating top command bar (collapsible icon, live text steering, `Local (2B)` / `Colab (8B)` / `.env` switcher, manual Colab start/stop, inline Approve/Deny, `WDA_EXCLUDEFROMCAPTURE`) |
+| `launch-bar.ps1` | Launches `skydive_bar.py` via `pythonw.exe` (pass `--console` for debug output) |
 | `voice.py` | Optional lazy-loaded CPU `int8` voice steering (`Silero VAD` + `faster-whisper` `tiny.en`) |
 | `main.py` | `Observe -> Plan -> Act` loop with `--dry-run` (default), `--guide`, `--execute`, `--test-overlay`, and `--voice` |
 | `run.ps1` | Convenience launcher invoking `.venv\Scripts\python.exe main.py` |
@@ -20,6 +22,16 @@ A modular, safe, backend-swappable **Windows 11 desktop computer-use agent** bui
 
 ## Quick Start
 
+### Floating Top Bar (Recommended — Skydive-Style)
+```powershell
+.\launch-bar.ps1
+```
+- Click the top-left icon to collapse/expand, drag to reposition, and pick **Guide** / **Auto** / **Dry**.
+- Switch seamlessly between **Local (2B)** (Ollama `qwen3-vl:2b`), **Colab (8B)** (zero-tunnel MCP proxy), or **.env** without editing `.env`.
+- When **Colab (8B)** is selected, click **Start Colab** only when needed and **Stop Colab** immediately afterward to stop Compute Unit burn.
+- While running, press Enter in the top bar to **steer live**, or approve/deny risky actions inline.
+
+### CLI Usage
 ```powershell
 # 1. Copy template and add your API key (`.env` is gitignored)
 Copy-Item .env.example .env
@@ -68,7 +80,7 @@ Uncomment any single preset in `.env` — no code changes required:
 ## Safety Rules
 
 - **Dry-run by default** (`--execute` is explicit opt-in).
-- **Double-press `Esc`** or **move cursor to any screen corner** to stop immediately.
+- **Double-press `Esc`**, **move cursor to any screen corner**, or **move the mouse >80 px during `--execute`** (`MOUSE_TAKEOVER_PX`) to restore manual control immediately.
 - **Fail-closed `[y/N]` gate** before terminal commands, file deletion, risky button labels (`Send`, `Delete`, `Pay`, `Submit`), send shortcuts (`Ctrl+Enter`, `Alt+S`), and sensitive windows (password managers, login/2FA, checkout/banking, UAC, `Administrator:`).
 - **Screenshot privacy:** `WDA_EXCLUDEFROMCAPTURE` hides the overlay from captures; remote backends prompt before capturing sensitive-looking windows; `SAVE_SCREENSHOTS=false` by default.
 - Never commit `.env` or `logs/`.

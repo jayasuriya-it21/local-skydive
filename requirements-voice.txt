@@ -1,15 +1,14 @@
-"""Optional Phase 4 dependencies for local CPU voice steering (`--voice`).
-
-Install only when you want live microphone steering:
-    uv pip install --python .venv\\Scripts\\python.exe -r requirements-voice.txt
-
-Uses `faster-whisper` (`tiny.en`, CPU `int8`) with its built-in Silero VAD filter
-(`vad_filter=True`) so it never touches your 4 GB GTX 1650 VRAM and avoids pulling
-a full PyTorch runtime just for voice activity detection.
-
-Optional frame-level Silero VAD pre-gating (heavier install):
-    uv pip install --python .venv\\Scripts\\python.exe silero-vad torch
-"""
+# Optional Phase 4 dependencies for local CPU voice steering (`--voice`).
+#
+# Install only when you want live microphone steering:
+#     uv pip install --python .venv\Scripts\python.exe -r requirements-voice.txt
+#
+# Uses `faster-whisper` (`tiny.en`, CPU `int8`) with its built-in Silero VAD filter
+# (`vad_filter=True`) so it never touches your 4 GB GTX 1650 VRAM and avoids pulling
+# a full PyTorch runtime just for voice activity detection.
+#
+# Optional frame-level Silero VAD pre-gating (heavier install):
+#     uv pip install --python .venv\Scripts\python.exe silero-vad torch
 
 numpy>=1.26.0,<3.0.0
 sounddevice>=0.4.6,<1.0.0

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import shutil
@@ -191,6 +192,7 @@ class ColabMCPClient:
         *,
         timeout: float = 180.0,
         retry_auth: bool = True,
+        retries_left: int = 2,
     ) -> dict[str, Any]:
         token = self._get_token(force_refresh=not retry_auth)
         headers = {
@@ -213,9 +215,24 @@ class ColabMCPClient:
                 ctype = resp.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and retry_auth:
-                return self._post_rpc(payload, timeout=timeout, retry_auth=False)
+                return self._post_rpc(
+                    payload,
+                    timeout=timeout,
+                    retry_auth=False,
+                    retries_left=retries_left,
+                )
             detail = exc.read().decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"Colab MCP HTTP {exc.code}: {detail[:400]}") from exc
+        except (http.client.IncompleteRead, http.client.RemoteDisconnected, urllib.error.URLError) as exc:
+            if retries_left > 0 and self._is_idempotent_rpc(payload):
+                time.sleep(1.5)
+                return self._post_rpc(
+                    payload,
+                    timeout=timeout,
+                    retry_auth=retry_auth,
+                    retries_left=retries_left - 1,
+                )
+            raise RuntimeError(f"Colab MCP connection interrupted: {exc}") from exc
 
         if not raw:
             return {}
@@ -230,6 +247,21 @@ class ColabMCPClient:
                             last_obj = parsed
             return last_obj
         return json.loads(raw)
+
+    @staticmethod
+    def _is_idempotent_rpc(payload: dict[str, Any]) -> bool:
+        """Return True for RPC calls safe to retry (including fixed-executionId execute_code)."""
+        if payload.get("method") != "tools/call":
+            return False
+        params = payload.get("params") or {}
+        tool = params.get("name")
+        if tool in {"list_runtimes", "get_subscription", "list_runtime_specs"}:
+            return True
+        if tool == "execute_code":
+            args = params.get("arguments") or {}
+            # Colab MCP reattaches instead of re-running when both session & executionId match.
+            return bool(args.get("session") and args.get("executionId"))
+        return False
 
     def ensure_initialized(self) -> None:
         if self._initialized:
@@ -329,22 +361,29 @@ class ColabMCPClient:
         return self.call_tool("execute_code", args, timeout=timeout)
 
 
-def build_remote_setup_code(model_name: str) -> str:
-    """Python snippet run inside Colab VM to install Ollama, start it locally, and pull model."""
-    return f"""
-import os, subprocess, time, urllib.request
-
-model_name = {model_name!r}
+def build_setup_install_ollama_code() -> str:
+    """Step 1/4: Print GPU info and install Ollama only if not already present."""
+    return """
+import subprocess
 
 def sh(cmd):
     print("+", cmd, flush=True)
     subprocess.run(cmd, shell=True, check=True)
 
 sh("nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv")
-
 if subprocess.run("command -v ollama", shell=True, stdout=subprocess.DEVNULL).returncode != 0:
     sh("apt-get -qq update && apt-get -qq install -y zstd pciutils >/dev/null")
     sh("curl -fsSL https://ollama.com/install.sh | sh")
+else:
+    print("Ollama already installed.")
+print("STEP1_OK")
+"""
+
+
+def build_setup_start_ollama_code() -> str:
+    """Step 2/4: Start Ollama bound strictly to 127.0.0.1:11434 if not already listening."""
+    return """
+import os, subprocess, time, urllib.request
 
 def ollama_up():
     try:
@@ -367,14 +406,47 @@ if not ollama_up():
         time.sleep(1)
     else:
         raise RuntimeError("Ollama failed to start; check /tmp/ollama_skydive.log")
+else:
+    print("Ollama already running on 127.0.0.1:11434.")
+print("STEP2_OK")
+"""
 
-sh(f"ollama pull {{model_name}}")
-sh("ollama list")
-# Warm up the runner into GPU VRAM once so Step 1 responds in ~6s instead of ~110s cold start.
-import json as _json
-_warm_req = urllib.request.Request(
+
+def build_setup_pull_model_code(model_name: str) -> str:
+    """Step 3/4: Pull `model_name` only if not already cached in Ollama."""
+    return f"""
+import json, subprocess, urllib.request
+
+model_name = {model_name!r}
+present = False
+try:
+    with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=5) as resp:
+        tags = json.loads(resp.read().decode("utf-8"))
+        names = [m.get("name", "") for m in tags.get("models", [])]
+        present = any(n == model_name or (":" not in model_name and n.startswith(model_name + ":")) for n in names)
+except Exception:
+    present = False
+
+if not present:
+    print(f"+ ollama pull {{model_name}}", flush=True)
+    subprocess.run(["ollama", "pull", model_name], check=True)
+else:
+    print(f"Model already pulled: {{model_name}}")
+
+subprocess.run(["ollama", "list"], check=True)
+print("STEP3_OK")
+"""
+
+
+def build_setup_warmup_code(model_name: str) -> str:
+    """Step 4/4: Send a 1-token warmup request so weights stay hot in GPU VRAM."""
+    return f"""
+import json, urllib.request
+
+model_name = {model_name!r}
+warm_req = urllib.request.Request(
     "http://127.0.0.1:11434/v1/chat/completions",
-    data=_json.dumps({{
+    data=json.dumps({{
         "model": model_name,
         "messages": [{{"role": "user", "content": "ok"}}],
         "max_tokens": 1,
@@ -383,12 +455,24 @@ _warm_req = urllib.request.Request(
     method="POST",
 )
 try:
-    with urllib.request.urlopen(_warm_req, timeout=180):
+    with urllib.request.urlopen(warm_req, timeout=180):
         print("Warmup OK: model hot in GPU VRAM.")
-except Exception as _exc:
-    print("Warmup skipped:", _exc)
+except Exception as exc:
+    print("Warmup skipped:", exc)
 print("COLAB_READY:", model_name)
 """
+
+
+def build_remote_setup_code(model_name: str) -> str:
+    """Compatibility wrapper joining all 4 setup steps into one script."""
+    return "\n".join(
+        [
+            build_setup_install_ollama_code(),
+            build_setup_start_ollama_code(),
+            build_setup_pull_model_code(model_name),
+            build_setup_warmup_code(model_name),
+        ]
+    )
 
 
 def build_remote_forward_code(
@@ -468,15 +552,32 @@ def _ensure_session_and_ollama(
     run_setup: bool,
 ) -> str:
     if run_setup:
-        print(f"[colab] Ensuring Ollama + {model_name} on {runtime_name} (first run takes ~1-2 min)...")
-        res = client.execute_code(build_remote_setup_code(model_name), runtime=runtime_name, timeout=420.0)
-        if res.get("executionError"):
-            raise RuntimeError(f"Colab setup error: {res['executionError']}")
-        stdout = str(res.get("stdout", ""))
-        print(stdout.strip())
-        session_name = str(res.get("session", ""))
+        print(f"[colab 1/4] Checking GPU & installing Ollama on {runtime_name}...", flush=True)
+        res1 = client.execute_code(
+            build_setup_install_ollama_code(),
+            runtime=runtime_name,
+            timeout=180.0,
+        )
+        if res1.get("executionError"):
+            raise RuntimeError(f"Colab setup step 1 error: {res1['executionError']}")
+        print(str(res1.get("stdout", "")).strip(), flush=True)
+        session_name = str(res1.get("session", ""))
         if not session_name:
             raise RuntimeError("Colab `execute_code` did not return a session name.")
+
+        steps = (
+            ("2/4", "Starting Ollama on 127.0.0.1:11434...", build_setup_start_ollama_code(), 60.0),
+            ("3/4", f"Ensuring model {model_name} is pulled...", build_setup_pull_model_code(model_name), 240.0),
+            ("4/4", f"Warming up {model_name} into GPU VRAM...", build_setup_warmup_code(model_name), 240.0),
+        )
+        for label, desc, code, timeout_sec in steps:
+            print(f"[colab {label}] {desc}", flush=True)
+            res = client.execute_code(code, session=session_name, timeout=timeout_sec)
+            if res.get("executionError"):
+                raise RuntimeError(f"Colab setup step {label} error: {res['executionError']}")
+            out = str(res.get("stdout", "")).strip()
+            if out:
+                print(out, flush=True)
         return session_name
 
     # Reuse runtime cleanly by checking Ollama tags in a new session.
